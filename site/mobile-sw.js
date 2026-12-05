@@ -1,6 +1,6 @@
 /* Trial Garden Field — service worker
    Bump CACHE version when you change the app files so phones pick up the new build. */
-const CACHE = "trialgarden-field-v11-2026-10-10r8";
+const CACHE = "trialgarden-field-v12-2026-12-05r9";
 const ROOT = new URL("./", self.location.href);
 const OFFLINE_URL = new URL("./", ROOT).href;
 const SHELL = [

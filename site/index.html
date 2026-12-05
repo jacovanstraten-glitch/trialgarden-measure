@@ -397,7 +397,7 @@ textarea{min-height:80px;resize:vertical}
    and uploads them as "delta" files to _inbox/ for the desktop app.
    ================================================================== */
 
-const APP_VERSION = "2026-10-10 · r8";
+const APP_VERSION = "2026-12-05 · r9 (measurements)";
 
 /* ---------- config ---------- */
 const MSAL_CLIENT_ID  = "d3f7ecc6-cdf5-4a5a-8528-263b09f6e3a4";
@@ -800,6 +800,7 @@ function render() {
     treatment: "Treatment",
     replicate: "Replicate",
     outbox: "Outbox",
+    round: "Measurement round",
     settings: "Settings",
     signIn: "Sign in"
   };
@@ -816,6 +817,7 @@ function render() {
     case "treatment": main.appendChild(renderTreatment()); break;
     case "replicate": main.appendChild(renderReplicate()); break;
     case "outbox":    main.appendChild(renderOutbox()); break;
+    case "round":     main.appendChild(renderRound()); break;
     case "settings":  main.appendChild(renderSettings()); break;
     default:          main.appendChild(renderHome());
   }
@@ -949,6 +951,22 @@ function renderTrial() {
   ));
   wrap.appendChild(el("button", {class:"btn", onclick:()=>openAddObservation({scope:"trial", trialId:t.id, targetId:null, replicate:null})},
     "+ Add trial-level observation"));
+  const rounds = (t.actions || []).filter(a => a.status === "open" && a.measure?.fields?.length);
+  if (rounds.length) {
+    wrap.appendChild(el("h2", {class:"section"}, "Open measurements"));
+    for (const a of rounds) {
+      const box = el("div", {class:"list-item", onclick:()=>navigate({view:"round", trialId:t.id, actionId:a.id})},
+        el("div", {class:"code"}, "📏"),
+        el("div", {class:"grow"}, el("div", {class:"t"}, a.title), el("div", {class:"s"}, a.measure.fields.join(" · "))),
+        el("div", {class:"arrow"}, "›"));
+      wrap.appendChild(box);
+      measuredSet(t, a).then(done => {
+        const reps = roundReplicates(t, a);
+        const n = reps.filter(x => done.has(x.tr.id + "|" + x.rep)).length;
+        box.querySelector(".s").textContent = `${n} of ${reps.length} measured · ` + a.measure.fields.join(" · ");
+      });
+    }
+  }
 
   wrap.appendChild(el("h2", {class:"section"}, "Treatments"));
   const active = (t.treatments||[]).filter(x => x.active !== false);
@@ -1013,9 +1031,33 @@ function renderReplicate() {
     el("div", {class:"kv"}, el("b", {}, "Replicate"), el("span", {class:"mono"}, code)),
     el("div", {class:"kv"}, el("b", {}, "QR payload"), el("span", {class:"mono small"}, t.code+"-"+tr.code+"-"+code))
   ));
+  const mActs = openMeasureActions(t, {scope:"replicate", targetId:tr.id, replicate:rep});
   wrap.appendChild(el("button", {class:"btn hero", onclick:()=>openAddObservation({scope:"replicate", trialId:t.id, targetId:tr.id, replicate:rep})},
     "+ Add observation here",
-    el("small", {}, "Text · photos · timestamp")));
+    el("small", {}, mActs.length ? "Text · photos · measurements" : "Text · photos · timestamp")));
+  for (const a of mActs) {
+    const line = el("div", {class:"banner info", style:{cursor:"pointer"}, onclick:()=>navigate({view:"round", trialId:t.id, actionId:a.id})},
+      "📏 " + a.title + " — checking…");
+    wrap.appendChild(line);
+    measuredSet(t, a).then(done => {
+      const ok = done.has(tr.id + "|" + rep);
+      line.className = "banner " + (ok ? "info" : "warn");
+      line.textContent = "📏 " + a.title + (ok ? " — measured ✓" : " — not measured yet") + "  ›";
+    });
+  }
+  const lp = (t.lastPhotos || {})[tr.id + "|" + rep];
+  if (lp) {
+    const box = el("div", {class:"card"},
+      el("div", {class:"small muted", style:{marginBottom:"6px"}}, "Previous photo · " + fmtDate(lp.addedAt)),
+      el("div", {class:"small muted"}, navigator.onLine ? "Loading…" : "Offline — not available"));
+    wrap.appendChild(box);
+    if (navigator.onLine) loadRefPhoto(lp).then(url => {
+      box.lastChild.remove();
+      if (url) box.appendChild(el("img", {src:url, alt:"previous photo", style:{width:"100%", borderRadius:"8px", display:"block"},
+        onclick:()=>openPhotoViewer({photos:[{url, name:"previous"}], initialIndex:0})}));
+      else box.appendChild(el("div", {class:"small muted"}, "Could not load the previous photo."));
+    });
+  }
   // recent observations from this device for this scope
   wrap.appendChild(el("h2", {class:"section"}, "Recent from this device"));
   const list = el("div"); wrap.appendChild(list);
@@ -1033,6 +1075,8 @@ function renderOutboxObs(r) {
   const wrap = el("div", {class:"obs"});
   wrap.appendChild(el("div", {class:"when"}, fmtDateTime(r.observation.at), el("span", {class:"who"}, " · " + (r.observation.author||"") + " · " + status)));
   wrap.appendChild(el("div", {class:"body"}, r.observation.text || ""));
+  for (const m of r.observation.measurements || [])
+    wrap.appendChild(el("div", {class:"small muted"}, "📏 " + Object.entries(m.values || {}).map(([k, v]) => k + ": " + v).join(" · ")));
   return wrap;
 }
 
@@ -1055,6 +1099,27 @@ function openAddObservation(ctx) {
     title:"Dictate — tap once to start, again to stop",
     onclick:(e)=>{ e.preventDefault(); toggleSpeech(ta, micBtn); }}, "🎤");
   body.appendChild(el("div", {class:"field-with-mic"}, ta, micBtn));
+  const mInputs = [];
+  for (const a of (trial ? openMeasureActions(trial, ctx) : [])) {
+    const box = el("div", {class:"card", style:{marginTop:"10px", padding:"10px"}},
+      el("div", {style:{fontWeight:"700", marginBottom:"6px"}}, "📏 " + a.title),
+      el("div", {class:"small muted", style:{marginBottom:"6px"}}, "Optional — fill in what you measured."));
+    for (const f of a.measure.fields) {
+      const inp = el("input", {type:"text", placeholder:f, inputmode: /\(|aantal|number|count|lengte|length|cm|mm|gewicht|weight|diam|hoogte|height|%/i.test(f) ? "decimal" : "text"});
+      mInputs.push({a, f, inp});
+      box.appendChild(el("div", {style:{marginBottom:"6px"}}, el("label", {}, f), inp));
+    }
+    body.appendChild(box);
+  }
+  const readMeasurements = () => {
+    const by = new Map();
+    for (const {a, f, inp} of mInputs) {
+      const v = inp.value.trim(); if (!v) continue;
+      if (!by.has(a.id)) by.set(a.id, {actionId: a.id, values: {}});
+      by.get(a.id).values[f] = v;
+    }
+    return [...by.values()];
+  };
   body.appendChild(el("div", {style:{marginTop:"8px"}},
     el("label", {}, "Date"),
     (() => { const inp = el("input", {type:"date", value: todayISO()}); return inp; })()
@@ -1113,7 +1178,8 @@ function openAddObservation(ctx) {
   const saveBtn = el("button", {class:"btn sm", style:{background:"var(--green)", color:"#fff"},
     onclick:async()=>{
       const text = ta.value.trim();
-      if (!text && !photos.length) { toast("Type something or attach a photo", "error"); return; }
+      const measurements = readMeasurements();
+      if (!text && !photos.length && !measurements.length) { toast("Type something, measure or attach a photo", "error"); return; }
       saveBtn.disabled = true;
       const author = authorInput.value.trim();
       if (author) localStorage.setItem("tg-author", author);
@@ -1124,6 +1190,7 @@ function openAddObservation(ctx) {
         scope: ctx.scope, trialId: ctx.trialId, targetId: ctx.targetId, replicate: ctx.replicate ?? null,
         at, author: author || null, text
       };
+      if (measurements.length) observation.measurements = measurements;
       try {
         await enqueueObservation(observation, photos);
         toast("Saved" + (navigator.onLine ? " · syncing…" : " · will sync when online"), "success");
@@ -1140,10 +1207,87 @@ function openAddObservation(ctx) {
   function close() { try { document.body.removeChild(back); } catch {} }
   // back gesture: don't silently throw away a half-written observation
   back._onBack = async () => {
-    if (!ta.value.trim() && !photos.length) { close(); return; }
+    if (!ta.value.trim() && !photos.length && !readMeasurements().length) { close(); return; }
     const ok = await confirmDialogSimple("Discard this observation? The text and photos you added will be lost.", "Discard");
     if (ok) close();
   };
+}
+
+/* =====================================================================
+   MEASUREMENTS — open actions with a list of fields (set up on the desktop)
+   ===================================================================== */
+function openMeasureActions(trial, ctx) {
+  if (ctx.scope !== "replicate") return [];
+  return (trial.actions || []).filter(a => a.status === "open" && a.measure?.fields?.length &&
+    (a.scope === "trial" || (a.targetId === ctx.targetId && (a.scope === "treatment" || a.replicate === ctx.replicate))));
+}
+function roundReplicates(trial, a) {
+  const out = [];
+  for (const tr of (trial.treatments || []).filter(x => x.active !== false)) {
+    if (a.scope !== "trial" && tr.id !== a.targetId) continue;
+    const n = tr.replicatesOverride ?? trial.defaultReplicates ?? 3;
+    for (let r = 1; r <= n; r++) { if (a.scope === "replicate" && r !== a.replicate) continue; out.push({tr, rep: r}); }
+  }
+  return out;
+}
+// measured = what the desktop has merged (in _index.json) + what this phone recorded itself
+async function measuredSet(trial, a) {
+  const done = new Set(a.measured || []);
+  try {
+    for (const r of await idbAll("outbox")) {
+      const o = r.observation || {};
+      if (o.scope === "replicate" && (o.measurements || []).some(m => m.actionId === a.id)) done.add(o.targetId + "|" + o.replicate);
+    }
+  } catch {}
+  return done;
+}
+function renderRound() {
+  const wrap = el("div");
+  if (!state.data) { loadIndex().then(()=>render()); return el("div", {class:"empty"}, el("div",{class:"spinner dark"})); }
+  const t = trialById(state.route.trialId);
+  const a = t && (t.actions || []).find(x => x.id === state.route.actionId);
+  if (!a) { toast("Measurement not found", "error"); return renderTrials(); }
+  wrap.appendChild(el("div", {class:"card"},
+    el("div", {class:"kv"}, el("b", {}, "Trial"), el("span", {}, t.code)),
+    el("div", {class:"kv"}, el("b", {}, "Measurement"), el("span", {}, a.title)),
+    el("div", {class:"kv"}, el("b", {}, "Fields"), el("span", {}, a.measure.fields.join(" · ")))));
+  const showAll = !!state.roundShowAll;
+  const head = el("div", {class:"row", style:{gap:"8px", margin:"8px 0", alignItems:"center"}},
+    el("div", {class:"grow small muted"}, "Counting…"),
+    el("button", {class:"btn sm secondary", onclick:()=>{ state.roundShowAll = !showAll; render(); }}, showAll ? "Only not measured" : "Show all"));
+  wrap.appendChild(head);
+  wrap.appendChild(el("button", {class:"btn", style:{marginBottom:"10px"}, onclick:startScan}, "📷 Scan next label"));
+  const list = el("div"); wrap.appendChild(list);
+  measuredSet(t, a).then(done => {
+    const reps = roundReplicates(t, a);
+    const todo = reps.filter(x => !done.has(x.tr.id + "|" + x.rep));
+    head.firstChild.textContent = `${reps.length - todo.length} of ${reps.length} measured · ${todo.length} to go`;
+    const shown = showAll ? reps : todo;
+    if (!shown.length) list.appendChild(el("div", {class:"banner info"}, "All replicates measured ✓"));
+    for (const x of shown) {
+      const code = "R" + String(x.rep).padStart(2, "0");
+      const ok = done.has(x.tr.id + "|" + x.rep);
+      list.appendChild(el("div", {class:"list-item", onclick:()=>navigate({view:"replicate", trialId:t.id, treatmentId:x.tr.id, replicate:x.rep})},
+        el("div", {class:"code"}, x.tr.code + " " + code),
+        el("div", {class:"grow"}, el("div", {class:"t"}, x.tr.name || ""), el("div", {class:"s"}, ok ? "✓ measured" : "not measured yet")),
+        el("div", {class:"arrow"}, "›")));
+    }
+  });
+  return wrap;
+}
+// previous photo of a replicate: small thumbnail from OneDrive, cached in memory
+const refPhotoCache = new Map();
+async function loadRefPhoto(lp) {
+  const key = (lp.path || []).join("/");
+  if (refPhotoCache.has(key)) return refPhotoCache.get(key);
+  await resolveWorkspace();
+  const enc = (lp.path || []).map(encodeURIComponent).join("/");
+  let blob = null;
+  try { blob = await graph(itemUrl(`:/${enc}:/thumbnails/0/large/content`)); } catch {}
+  if (!(blob instanceof Blob)) { try { blob = await graph(itemUrl(`:/${enc}:/content`)); } catch { blob = null; } }
+  const url = blob instanceof Blob ? URL.createObjectURL(blob) : null;
+  refPhotoCache.set(key, url);
+  return url;
 }
 
 /* ---------- OUTBOX ---------- */
